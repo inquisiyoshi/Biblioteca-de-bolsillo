@@ -206,6 +206,17 @@
     color: #fff6e5;
     border-left: 14px solid rgba(0,0,0,0.3);
     cursor: pointer;
+    background-size: cover;
+    background-position: center;
+    background-repeat: no-repeat;
+  }
+  .book-3d-preview.has-cover {
+    padding: 0;
+    border-left: 10px solid rgba(0,0,0,0.35);
+  }
+  .book-3d-preview.has-cover #previewCoverTitle,
+  .book-3d-preview.has-cover #previewCoverAuthor {
+    display: none;
   }
   .book-3d-pages {
     position: absolute;
@@ -303,11 +314,21 @@
   }
   #drawCanvas {
     position: absolute;
-    inset: 0;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
     z-index: 5;
     touch-action: none;
   }
-  #pdfCanvas { display: block; position: relative; z-index: 1; }
+  #pdfCanvas { display: block; position: relative; z-index: 1; max-width: 100%; height: auto; }
+  .book-sheet { max-width: 100%; }
+  @media (max-width: 640px) {
+    .reader-topbar { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; gap: 6px; padding: 6px 10px; }
+    .reader-topbar > div { flex-shrink: 0; flex-wrap: nowrap !important; }
+    #readerBookTitle { max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; }
+    .reader-stage { padding: 8px; align-items: flex-start; }
+  }
   #demoContent {
     width: 600px;
     min-height: 780px;
@@ -489,6 +510,13 @@
         <div>
           <label>Color</label>
           <input type="color" id="editColor" style="height:32px;padding:2px;">
+        </div>
+        <div>
+          <label>Pág. portada (PDF)</label>
+          <div style="display:flex;gap:6px;">
+            <input type="number" id="editCoverPage" min="1" value="1" style="flex:1;">
+            <button type="button" id="applyCoverPageBtn" style="padding:6px 10px;white-space:nowrap;">Usar</button>
+          </div>
         </div>
       </div>
       <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:14px;">
@@ -746,6 +774,31 @@ function renderShelves() {
   });
 }
 
+async function renderCoverFromPdf(doc, pageNum = 1) {
+  const safePage = Math.max(1, Math.min(doc.numPages, Number(pageNum) || 1));
+  const page = await doc.getPage(safePage);
+  const baseVp = page.getViewport({ scale: 1 });
+  const targetWidth = 260;
+  const vp = page.getViewport({ scale: targetWidth / baseVp.width });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(vp.width);
+  canvas.height = Math.round(vp.height);
+  const ctx = canvas.getContext('2d');
+  await page.render({ canvasContext: ctx, viewport: vp }).promise;
+  return { dataUrl: canvas.toDataURL('image/jpeg', 0.78), page: safePage };
+}
+
+function applyCoverToPreview(book) {
+  const coverEl = document.getElementById('previewCover');
+  if (book.coverDataUrl) {
+    coverEl.style.backgroundImage = `url(${book.coverDataUrl})`;
+    coverEl.classList.add('has-cover');
+  } else {
+    coverEl.style.backgroundImage = 'none';
+    coverEl.classList.remove('has-cover');
+  }
+}
+
 function openBookModal(id) {
   selectedBookId = id;
   const book = state.books.find(b => b.id === id);
@@ -753,6 +806,22 @@ function openBookModal(id) {
   document.getElementById('modalTitle').textContent = book.title;
   document.getElementById('modalMeta').textContent = `${book.author || 'Sin autor'} · Página ${book.currentPage || 1} de ${book.totalPages || 1}`;
   document.getElementById('previewCover').style.backgroundColor = book.color || '#7c2d23';
+  document.getElementById('editCoverPage').value = book.coverPage || 1;
+  document.getElementById('editCoverPage').max = book.totalPages || 1;
+  applyCoverToPreview(book);
+  if (!book.isDemo && !book.coverDataUrl && window.pdfjsLib) {
+    getPdfBlob(book.id).then(async (buf) => {
+      if (!buf) return;
+      try {
+        const doc = await pdfjsLib.getDocument({ data: buf.slice(0) }).promise;
+        const { dataUrl, page } = await renderCoverFromPdf(doc, book.coverPage || 1);
+        book.coverDataUrl = dataUrl;
+        book.coverPage = page;
+        saveState();
+        if (selectedBookId === book.id) applyCoverToPreview(book);
+      } catch (err) {}
+    });
+  }
   document.getElementById('previewCoverTitle').textContent = book.title;
   document.getElementById('previewCoverAuthor').textContent = book.author || '';
 
@@ -799,6 +868,37 @@ document.getElementById('saveBookMetaBtn').onclick = () => {
   saveState();
   renderShelves();
   closeBookModal();
+};
+
+document.getElementById('applyCoverPageBtn').onclick = async () => {
+  const book = state.books.find(b => b.id === selectedBookId);
+  if (!book || book.isDemo) {
+    alert('Esta opción solo está disponible para libros en PDF.');
+    return;
+  }
+  const pageNum = Number(document.getElementById('editCoverPage').value) || 1;
+  const buf = await getPdfBlob(book.id);
+  if (!buf || !window.pdfjsLib) {
+    alert('No se pudo leer el archivo PDF desde el navegador.');
+    return;
+  }
+  const btn = document.getElementById('applyCoverPageBtn');
+  btn.textContent = '...';
+  btn.disabled = true;
+  try {
+    const doc = await pdfjsLib.getDocument({ data: buf.slice(0) }).promise;
+    const { dataUrl, page } = await renderCoverFromPdf(doc, pageNum);
+    book.coverDataUrl = dataUrl;
+    book.coverPage = page;
+    document.getElementById('editCoverPage').value = page;
+    saveState();
+    applyCoverToPreview(book);
+  } catch (err) {
+    alert('No se pudo generar la portada de esa página.');
+  } finally {
+    btn.textContent = 'Usar';
+    btn.disabled = false;
+  }
 };
 
 document.getElementById('deleteBookBtn').onclick = () => {
@@ -850,7 +950,11 @@ async function renderPage() {
     pdfCanvas.style.display = 'block';
     demoDiv.style.display = 'none';
     const page = await pdfDoc.getPage(currentPage);
-    const viewport = page.getViewport({ scale: 1.35 });
+    const stage = document.getElementById('readerStage');
+    const availWidth = Math.max(280, (stage ? stage.clientWidth : window.innerWidth) - 24);
+    const baseViewport = page.getViewport({ scale: 1 });
+    const fitScale = Math.min(2.0, (availWidth / baseViewport.width) * zoom);
+    const viewport = page.getViewport({ scale: fitScale });
     w = viewport.width;
     h = viewport.height;
     pdfCanvas.width = w;
@@ -920,8 +1024,9 @@ document.getElementById('paperTone').onchange = (e) => {
   document.getElementById('bookSheet').className = `book-sheet ${e.target.value}`;
 };
 function updateZoom() {
-  document.getElementById('bookSheet').style.transform = `scale(${zoom})`;
+  document.getElementById('bookSheet').style.transform = 'none';
   document.getElementById('zoomLabel').textContent = Math.round(zoom * 100) + '%';
+  if (pdfDoc) { renderPage(); }
 }
 document.getElementById('zoomInBtn').onclick = () => { zoom = Math.min(2, +(zoom + 0.15).toFixed(2)); updateZoom(); };
 document.getElementById('zoomOutBtn').onclick = () => { zoom = Math.max(0.6, +(zoom - 0.15).toFixed(2)); updateZoom(); };
@@ -1059,9 +1164,14 @@ document.getElementById('pdfInput').onchange = async (e) => {
   const id = 'pdf-' + Date.now();
   await savePdfBlob(id, buf);
   let numPages = 1;
+  let coverDataUrl = null;
   if (window.pdfjsLib) {
     const doc = await pdfjsLib.getDocument({ data: buf.slice(0) }).promise;
     numPages = doc.numPages;
+    try {
+      const res = await renderCoverFromPdf(doc, 1);
+      coverDataUrl = res.dataUrl;
+    } catch (err) {}
   }
   state.books.push({
     id,
@@ -1072,6 +1182,8 @@ document.getElementById('pdfInput').onchange = async (e) => {
     texture: 'texture-leather',
     totalPages: numPages,
     currentPage: 1,
+    coverPage: 1,
+    coverDataUrl,
     isDemo: false,
     bookmarks: [],
     notes: {},
